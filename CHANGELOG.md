@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+### Added
+
+- `ytpipe_search_page_ex`: search with a sort order (relevance, newest first, most viewed) and an upload date (today, this week, this month, this year). YouTube no longer sorts by date, so newest first merges its date filters, requested at the same time.
+- `ytpipe_report_playback`: adds a video to the signed-in user's watch history and saves the position, with the reports YouTube's own player sends.
+
 ## 0.2.0 (2026-12-27)
 
 ### Added

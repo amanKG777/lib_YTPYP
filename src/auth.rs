@@ -179,6 +179,24 @@ impl Session {
         req
     }
 
+    /// A signed-in GET to one of the addresses YouTube gives for reporting playback.
+    pub fn report(&self, url: &str) -> Result<(), String> {
+        if !is_report_url(url) {
+            return Err("unexpected address".to_string());
+        }
+        agent()
+            .get(url)
+            .set("User-Agent", WEB_UA)
+            .set("Cookie", &self.jar.header())
+            .call()
+            .map(|_| ())
+            .map_err(|e| match e {
+                // The full error would contain the address, which has account details in it.
+                ureq::Error::Status(code, _) => format!("HTTP {}", code),
+                ureq::Error::Transport(t) => t.kind().to_string(),
+            })
+    }
+
     fn authorization(&self, now: u64) -> String {
         let third = self.jar.get("__Secure-3PAPISID");
         [
@@ -191,6 +209,11 @@ impl Session {
         .collect::<Vec<_>>()
         .join(" ")
     }
+}
+
+/// Cookies may only go to YouTube itself.
+fn is_report_url(url: &str) -> bool {
+    ["https://s.youtube.com/api/stats/", "https://www.youtube.com/api/stats/"].iter().any(|p| url.starts_with(p))
 }
 
 fn sid_hash(scheme: &str, sid: &str, user: Option<&str>, now: u64) -> String {
@@ -221,6 +244,13 @@ mod tests {
         assert_eq!((c.logged_in, c.delegated_session_id, c.user_session_id.as_deref()), (Some(false), None, Some("me")));
         assert_eq!(c.visitor_data, None);
         assert_eq!(PageConfig::parse("<html>"), PageConfig::default());
+    }
+
+    #[test]
+    fn reports_only_go_to_youtube() {
+        assert!(is_report_url("https://s.youtube.com/api/stats/playback?a=1"));
+        assert!(!is_report_url("https://s.youtube.com.example.com/api/stats/playback"));
+        assert!(!is_report_url("http://s.youtube.com/api/stats/playback"));
     }
 
     #[test]

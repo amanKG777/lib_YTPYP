@@ -599,6 +599,75 @@ fn fetch_via_tv(video_id: &str, session: Option<&crate::auth::Session>, details:
     result
 }
 
+/// The playback being reported to the signed-in user's watch history.
+struct Reporting {
+    video_id: String,
+    play_id: u32,
+    /// Ties the reports of one playback together.
+    cpn: String,
+    playback_url: String,
+    watchtime_url: String,
+    started: Instant,
+}
+
+/// Tells YouTube that the user listened from `from` to `to` (seconds). That puts the video in their
+/// history, and YouTube offers to continue from `to` (not for short and music videos). Calls with the same `play_id` belong to one
+/// playback of the video; `stopped` ends it, and is what makes YouTube reliably save the position.
+/// The same reports as YouTube's own player sends.
+pub fn report_playback(video_id: &str, play_id: u32, from: f64, to: f64, stopped: bool) -> Result<(), String> {
+    static CURRENT: Mutex<Option<Reporting>> = Mutex::new(None);
+    // Held throughout, so that reports arrive in order.
+    let mut current = lock(&CURRENT);
+    let session = crate::auth::session()?;
+    let is_same = current.as_ref().map_or(false, |r| r.video_id == video_id && r.play_id == play_id);
+    if !is_same {
+        *current = None;
+        let player = crate::solver::player()?;
+        let json = crate::browse::signed_in_playback(&session, video_id, player.signature_timestamp)?;
+        let address = |key: &str| {
+            json["playbackTracking"][key]["baseUrl"].as_str().map(str::to_string).ok_or_else(|| {
+                let reason = json["playabilityStatus"]["reason"].as_str().unwrap_or("no reason given");
+                format!("YouTube gave no address to report to ({})", reason)
+            })
+        };
+        let new = Reporting {
+            video_id: video_id.to_string(),
+            play_id,
+            cpn: random_string(16),
+            playback_url: address("videostatsPlaybackUrl")?,
+            watchtime_url: address("videostatsWatchtimeUrl")?,
+            // The first report comes when `to` was reached.
+            started: Instant::now().checked_sub(Duration::from_secs_f64((to - from).clamp(0.0, 86_400.0))).unwrap_or_else(Instant::now),
+        };
+        session.report(&report_url(&new.playback_url, &new.cpn, from, 0.0, None)).map_err(not_taken)?;
+        *current = Some(new);
+    }
+    let Some(r) = current.as_ref() else { return Ok(()) };
+    let url = report_url(&r.watchtime_url, &r.cpn, to, r.started.elapsed().as_secs_f64(), Some((from, to)));
+    let state = if stopped { "&state=paused&final=1" } else { "&state=playing" };
+    session.report(&(url + state)).map_err(not_taken)
+}
+
+fn not_taken(e: String) -> String {
+    format!("YouTube didn't take the report: {}", e)
+}
+
+/// `elapsed` is the time since the playback began.
+fn report_url(base: &str, cpn: &str, position: f64, elapsed: f64, listened: Option<(f64, f64)>) -> String {
+    let seconds = |s: f64| format!("{:.3}", s.max(0.0));
+    let mut set = vec![("ver", "2".to_string()), ("cpn", cpn.to_string()), ("cmt", seconds(position)), ("el", "detailpage".to_string()), ("rt", seconds(elapsed))];
+    if let Some((from, to)) = listened {
+        set.extend([("st", seconds(from)), ("et", seconds(to))]);
+    }
+    let (path, query) = base.split_once('?').unwrap_or((base, ""));
+    let kept = query.split('&').filter(|kv| {
+        let key = kv.split('=').next().unwrap_or("");
+        !key.is_empty() && !set.iter().any(|(k, _)| *k == key)
+    });
+    let all: Vec<String> = kept.map(str::to_string).chain(set.iter().map(|(k, v)| format!("{}={}", k, v))).collect();
+    format!("{}?{}", path, all.join("&"))
+}
+
 /// How long YouTube holds back the links because of an ad before the video. Asking sooner is
 /// answered with HTTP 403.
 fn ad_wait(json: &serde_json::Value) -> Duration {
@@ -1150,6 +1219,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn watched_reports() {
+        assert_eq!(
+            report_url("https://s.youtube.com/api/stats/playback?docid=x&len=213&el=shorts&ei=a%2Cb", "C", 5.0, 0.0, None),
+            "https://s.youtube.com/api/stats/playback?docid=x&len=213&ei=a%2Cb&ver=2&cpn=C&cmt=5.000&el=detailpage&rt=0.000"
+        );
+        assert!(report_url("https://h/w?len=213", "C", 65.5, 61.0, Some((5.0, 65.5))).ends_with("&cmt=65.500&el=detailpage&rt=61.000&st=5.000&et=65.500"));
+    }
+
+    /// Adds a video to the watch history of the account in YTPIPE_TEST_COOKIES.
+    #[test]
+    #[ignore = "needs a YouTube login"]
+    fn signed_in_report_playback() {
+        let Some(file) = std::env::var_os("YTPIPE_TEST_COOKIES") else { return println!("skipped: no cookies") };
+        crate::auth::set_source(Some(crate::cookies::Source::File(file.into())));
+        // 888 seconds long: YouTube doesn't keep positions for short and music videos. Only says how
+        // far this one was watched; the rest of the history is nobody's business.
+        let id = "eRsGyueVLvQ";
+        // In real time, since YouTube ignores some reports of more than could have been heard.
+        let listen_from = |play_id, from: f64| {
+            std::thread::sleep(Duration::from_secs(8));
+            report_playback(id, play_id, from, from + 8.0, false).expect("report");
+            std::thread::sleep(Duration::from_secs(6));
+            report_playback(id, play_id, from + 8.0, from + 14.0, true).expect("report");
+            std::thread::sleep(Duration::from_secs(4));
+            let session = crate::auth::session().expect("login");
+            crate::browse::signed_in_watched_percent(&session, id).expect("history")
+        };
+        let play = unix_now() as u32;
+        let later = listen_from(play, 500.0);
+        let earlier = listen_from(play + 1, 200.0);
+        println!("stopped at 514 s: {:?} %, then at 214 s: {:?} %", later, earlier);
+        assert_eq!((later, earlier), (Some(57), Some(24)));
     }
 
     #[test]

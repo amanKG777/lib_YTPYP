@@ -28,13 +28,92 @@ impl ItemKind {
         }
     }
 
-    fn search_params(self) -> &'static str {
-        match self {
-            ItemKind::Video => "EgIQAQ==",
-            ItemKind::Playlist => "EgIQAw==",
-            ItemKind::Channel => "EgIQAg==",
-        }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Relevance,
+    /// YouTube no longer offers this, so it is put together from its date filters (see `newest`).
+    Newest,
+    Views,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Default)]
+pub enum Uploaded {
+    #[default]
+    AnyTime,
+    Today,
+    ThisWeek,
+    ThisMonth,
+    ThisYear,
+}
+
+/// Only for videos; other kinds are always sorted by relevance.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchOptions {
+    pub sort: Sort,
+    pub uploaded: Uploaded,
+}
+
+impl SearchOptions {
+    pub fn from_i32(sort: i32, uploaded: i32) -> Option<Self> {
+        Some(SearchOptions {
+            sort: *[Sort::Relevance, Sort::Newest, Sort::Views].get(usize::try_from(sort).ok()?)?,
+            uploaded: *[Uploaded::AnyTime, Uploaded::Today, Uploaded::ThisWeek, Uploaded::ThisMonth, Uploaded::ThisYear]
+                .get(usize::try_from(uploaded).ok()?)?,
+        })
     }
+}
+
+/// YouTube's `params` for a search: a small protobuf with the sort order and filters.
+fn search_params(kind: ItemKind, options: SearchOptions) -> String {
+    use base64::Engine;
+    let mut filters = Vec::new();
+    if options.uploaded != Uploaded::AnyTime {
+        filters.extend([0x08, options.uploaded as u8 + 1]);
+    }
+    filters.extend([0x10, match kind {
+        ItemKind::Video => 1,
+        ItemKind::Channel => 2,
+        ItemKind::Playlist => 3,
+    }]);
+    let mut out = Vec::new();
+    if options.sort == Sort::Views {
+        out.extend([0x08, 3]);
+    }
+    out.extend([0x12, filters.len() as u8]);
+    out.extend(filters);
+    base64::engine::general_purpose::STANDARD.encode(out)
+}
+
+/// Seconds since a video was published, from texts like "2 weeks ago" or "Streamed 1 day ago".
+fn age_of(published: &str) -> Option<u64> {
+    let words: Vec<&str> = published.split_whitespace().collect();
+    let ago = words.iter().position(|w| *w == "ago").filter(|i| *i >= 2)?;
+    let unit = match words[ago - 1].trim_end_matches('s') {
+        "second" => 1,
+        "minute" => 60,
+        "hour" => 3600,
+        "day" => 86_400,
+        "week" => 7 * 86_400,
+        "month" => 30 * 86_400,
+        "year" => 365 * 86_400,
+        _ => return None,
+    };
+    Some(words[ago - 2].parse::<u64>().ok()? * unit)
+}
+
+/// YouTube's date filters let some older videos through.
+fn is_within(published: &str, uploaded: Uploaded) -> bool {
+    let days = match uploaded {
+        Uploaded::AnyTime => return true,
+        Uploaded::Today => 1,
+        Uploaded::ThisWeek => 7,
+        Uploaded::ThisMonth => 31,
+        Uploaded::ThisYear => 364,
+    };
+    age_of(published).map_or(true, |age| age <= days * 86_400)
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +125,8 @@ pub struct Item {
     /// Duration text for videos, "N videos" for playlists, subscriber text for channels.
     pub info: String,
     pub duration_seconds: u32,
+    /// "2 weeks ago" for videos in search results, otherwise empty.
+    pub published: String,
 }
 
 #[derive(Debug, Default)]
@@ -103,6 +184,38 @@ fn web_post_as(login: Login, endpoint: &str, mut body: Value) -> Result<Value, S
 /// Details of a video as the signed-in user sees them.
 pub(crate) fn signed_in_player(session: &crate::auth::Session, video_id: &str) -> Result<Value, String> {
     web_post_as(Some(session), "player", serde_json::json!({ "videoId": video_id }))
+}
+
+/// The website's answer for playing a video, which has the addresses for reporting playback.
+pub(crate) fn signed_in_playback(
+    session: &crate::auth::Session,
+    video_id: &str,
+    signature_timestamp: u32,
+) -> Result<Value, String> {
+    let body = serde_json::json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": signature_timestamp } }
+    });
+    web_post_as(Some(session), "player", body)
+}
+
+/// How much of a video the history says was watched. None if it isn't in there.
+#[cfg(test)]
+pub(crate) fn signed_in_watched_percent(session: &crate::auth::Session, id: &str) -> Result<Option<u64>, String> {
+    fn find<'a>(v: &'a Value, id: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(m) if m.get("videoId").or(m.get("contentId")).and_then(Value::as_str) == Some(id) => Some(v),
+            Value::Object(m) => m.values().find_map(|x| find(x, id)),
+            Value::Array(a) => a.iter().find_map(|x| find(x, id)),
+            _ => None,
+        }
+    }
+    let json = web_post_as(Some(session), "browse", serde_json::json!({ "browseId": "FEhistory" }))?;
+    Ok(find(&json["contents"], id).map(|item| {
+        ["percentDurationWatched", "startPercent"].iter().find_map(|k| find_first(item, k)).and_then(Value::as_u64).unwrap_or(0)
+    }))
 }
 
 fn is_channel_id(s: &str) -> bool {
@@ -252,6 +365,7 @@ fn parse_item(el: &Value) -> Option<Item> {
             channel,
             info,
             duration_seconds,
+            published: text_of(&vr["publishedTimeText"]),
         });
     }
 
@@ -265,6 +379,7 @@ fn parse_item(el: &Value) -> Option<Item> {
             channel: text_of(&pr["longBylineText"]),
             duration_seconds: parse_duration(&info),
             info,
+            published: String::new(),
         });
     }
 
@@ -277,6 +392,7 @@ fn parse_item(el: &Value) -> Option<Item> {
             channel: String::new(),
             info: text_of(&cr["videoCountText"]),
             duration_seconds: 0,
+            published: String::new(),
         });
     }
 
@@ -297,6 +413,7 @@ fn parse_item(el: &Value) -> Option<Item> {
                 channel,
                 duration_seconds: parse_duration(&badge),
                 info: badge,
+                published: rows.iter().flatten().find(|t| age_of(t).is_some()).cloned().unwrap_or_default(),
             }),
             "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_PODCAST" | "LOCKUP_CONTENT_TYPE_ALBUM" => Some(Item {
                 kind: ItemKind::Playlist,
@@ -305,6 +422,7 @@ fn parse_item(el: &Value) -> Option<Item> {
                 channel,
                 info: badge,
                 duration_seconds: 0,
+                published: String::new(),
             }),
             _ => None,
         };
@@ -361,9 +479,79 @@ fn collect(v: &Value, want: Option<ItemKind>, page: &mut Page, seen: &mut HashSe
 }
 
 pub fn search_page(query: &str, kind: ItemKind, continuation: Option<&str>) -> Result<Page, String> {
+    search_page_with(query, kind, SearchOptions::default(), continuation)
+}
+
+pub fn search_page_with(
+    query: &str,
+    kind: ItemKind,
+    options: SearchOptions,
+    continuation: Option<&str>,
+) -> Result<Page, String> {
+    let options = if kind == ItemKind::Video { options } else { SearchOptions::default() };
+    if options.sort == Sort::Newest && continuation.is_none() {
+        return newest(query, options.uploaded);
+    }
+    let mut page = fetch_search_page(query, kind, options, continuation)?;
+    page.items.retain(|i| is_within(&i.published, options.uploaded));
+    if options.uploaded != Uploaded::AnyTime {
+        show_dates(&mut page);
+    }
+    Ok(page)
+}
+
+/// Results by upload date. YouTube only offers relevance and popularity now, but still has date
+/// filters: ask for each period at the same time, then sort. There is no next page.
+fn newest(query: &str, uploaded: Uploaded) -> Result<Page, String> {
+    let periods: Vec<Uploaded> = [Uploaded::Today, Uploaded::ThisWeek, Uploaded::ThisMonth, Uploaded::ThisYear]
+        .into_iter()
+        .filter(|p| uploaded == Uploaded::AnyTime || *p <= uploaded)
+        .collect();
+    let answers: Vec<Result<Page, String>> = std::thread::scope(|s| {
+        let running: Vec<_> = periods
+            .iter()
+            .map(|p| {
+                let options = SearchOptions { sort: Sort::Relevance, uploaded: *p };
+                s.spawn(move || fetch_search_page(query, ItemKind::Video, options, None))
+            })
+            .collect();
+        running.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("search failed".to_string()))).collect()
+    });
+
+    let mut page = Page::default();
+    let mut seen = HashSet::new();
+    let mut error = None;
+    for answer in answers {
+        match answer {
+            Ok(p) => page.items.extend(p.items.into_iter().filter(|i| seen.insert(i.id.clone()))),
+            Err(e) => error = Some(e),
+        }
+    }
+    if let Some(e) = error.filter(|_| page.items.is_empty()) {
+        return Err(e);
+    }
+    page.items.retain(|i| is_within(&i.published, uploaded));
+    // Stable, so relevance decides between equal dates. Without a date (live now) comes last.
+    page.items.sort_by_key(|i| age_of(&i.published).unwrap_or(u64::MAX));
+    show_dates(&mut page);
+    Ok(page)
+}
+
+fn show_dates(page: &mut Page) {
+    for i in page.items.iter_mut().filter(|i| !i.published.is_empty()) {
+        i.info = if i.info.is_empty() { i.published.clone() } else { format!("{}, {}", i.info, i.published) };
+    }
+}
+
+fn fetch_search_page(
+    query: &str,
+    kind: ItemKind,
+    options: SearchOptions,
+    continuation: Option<&str>,
+) -> Result<Page, String> {
     let body = match continuation {
         Some(tok) if !tok.is_empty() => serde_json::json!({ "continuation": tok }),
-        _ => serde_json::json!({ "query": query, "params": kind.search_params() }),
+        _ => serde_json::json!({ "query": query, "params": search_params(kind, options) }),
     };
     let json = web_post("search", body)?;
     let mut page = Page::default();
@@ -483,6 +671,7 @@ pub fn expand(target: &UrlTarget, max_items: usize) -> Result<(String, Vec<Item>
                 channel: String::new(),
                 info: String::new(),
                 duration_seconds: 0,
+                published: String::new(),
             }],
         )),
         UrlTarget::Playlist(id) => expand_playlist(id, max_items),
@@ -514,6 +703,52 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(classify_url(input), want, "{}", input);
         }
+    }
+
+    #[test]
+    fn search_options() {
+        let p = |kind, sort, uploaded| search_params(kind, SearchOptions { sort, uploaded });
+        // As YouTube's own pages send them.
+        assert_eq!(p(ItemKind::Video, Sort::Relevance, Uploaded::AnyTime), "EgIQAQ==");
+        assert_eq!(p(ItemKind::Playlist, Sort::Relevance, Uploaded::AnyTime), "EgIQAw==");
+        assert_eq!(p(ItemKind::Channel, Sort::Relevance, Uploaded::AnyTime), "EgIQAg==");
+        assert_eq!(p(ItemKind::Video, Sort::Views, Uploaded::AnyTime), "CAMSAhAB");
+        assert_eq!(p(ItemKind::Video, Sort::Relevance, Uploaded::Today), "EgQIAhAB");
+        assert_eq!(p(ItemKind::Video, Sort::Relevance, Uploaded::ThisYear), "EgQIBRAB");
+        assert!(SearchOptions::from_i32(3, 0).is_none() && SearchOptions::from_i32(0, 5).is_none());
+        assert!(SearchOptions::from_i32(-1, 0).is_none());
+    }
+
+    #[test]
+    fn upload_ages() {
+        assert_eq!(age_of("2 hours ago"), Some(7200));
+        assert_eq!(age_of("Streamed 1 week ago"), Some(604_800));
+        assert_eq!(age_of("1,234 views"), None);
+        assert_eq!(age_of("ago"), None);
+        assert!(is_within("6 days ago", Uploaded::ThisWeek) && !is_within("2 weeks ago", Uploaded::ThisWeek));
+        assert!(is_within("11 months ago", Uploaded::ThisYear) && !is_within("1 year ago", Uploaded::ThisYear));
+        assert!(is_within("", Uploaded::Today));
+    }
+
+    #[test]
+    #[ignore = "hits the network; run with --ignored"]
+    fn live_search_options() {
+        let run = |sort, uploaded| {
+            let t = std::time::Instant::now();
+            let p = search_page_with("lofi hip hop", ItemKind::Video, SearchOptions { sort, uploaded }, None).unwrap();
+            let ages: Vec<&str> = p.items.iter().map(|i| i.published.as_str()).collect();
+            println!("{:?} {:?}: {} in {:?}: {}", sort, uploaded, p.items.len(), t.elapsed(), ages.iter().step_by(ages.len() / 8 + 1).copied().collect::<Vec<_>>().join(", "));
+            assert!(p.items.len() >= 5);
+            p
+        };
+        let newest = run(Sort::Newest, Uploaded::AnyTime);
+        assert!(newest.items.len() > 30);
+        let ages: Vec<u64> = newest.items.iter().map(|i| age_of(&i.published).unwrap_or(u64::MAX)).collect();
+        assert!(ages.windows(2).all(|w| w[0] <= w[1]));
+        assert!(ages[0] <= 2 * 86_400);
+        run(Sort::Newest, Uploaded::ThisWeek);
+        run(Sort::Relevance, Uploaded::ThisMonth);
+        run(Sort::Views, Uploaded::AnyTime);
     }
 
     #[test]

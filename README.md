@@ -156,7 +156,7 @@ The app clients can't use a login, so age-restricted, private and members-only v
 - **Browser** (`ytpipe_set_cookies_from_browser`): yt-dlp's `BROWSER[:PROFILE][::CONTAINER]`. `firefox` (with containers), `brave`, `chrome`, `chromium`, `edge`, `opera`, `vivaldi`, `whale`. The most recently used profile is the default. Chromium cookies protected with app-bound encryption (`v20`) are deliberately not decrypted; the error suggests Firefox or a file.
 - **File** (`ytpipe_set_cookies_file`): Netscape cookies.txt.
 
-Only cookies for youtube.com are used. The database is copied to a temporary folder while it is read, then deleted. The login is kept in memory for 30 minutes, and read again sooner if YouTube refuses it. Requests that carry it go only to `www.youtube.com` and never follow redirects.
+Only cookies for youtube.com are used. The database is copied to a temporary folder while it is read, then deleted. The login is kept in memory for 30 minutes, and read again sooner if YouTube refuses it. Requests that carry it go only to `www.youtube.com` (and `s.youtube.com` for `ytpipe_report_playback`), and never follow redirects.
 
 ### Unscrambling the TV client's links
 
@@ -254,6 +254,15 @@ int32_t ytpipe_search_page(
     ytpipe_item_cb callback, void* user_data,
     char* out_continuation, size_t out_continuation_max);
 
+int32_t ytpipe_search_page_ex(
+    const char* query, int32_t kind, int32_t sort, int32_t uploaded, const char* continuation,
+    ytpipe_item_cb callback, void* user_data,
+    char* out_continuation, size_t out_continuation_max);
+
+int32_t ytpipe_report_playback(
+    const char* video_id, uint32_t play_id, double from_sec, double to_sec, int32_t stopped,
+    char* out_error, size_t out_error_max);
+
 int32_t ytpipe_expand_url(
     const char* input, int32_t max_items,
     ytpipe_item_cb callback, void* user_data,
@@ -302,6 +311,12 @@ Simple video search. Calls `callback` once per result, up to `max_results` (`<= 
 
 #### `ytpipe_search_page`
 Fetches one page of a search for `kind` (1 video, 2 playlist, 3 channel). For the first page, pass `continuation` as NULL or empty. For the next page, pass the token the previous call wrote to `out_continuation`; `query` is then ignored, but `kind` still filters the results. `out_continuation` is set to an empty string when there are no more pages (or the token didn't fit; 4 KB is plenty). Returns the number of items on this page, or `-1` on error (including an empty query with no continuation, or an invalid `kind`).
+
+#### `ytpipe_search_page_ex`
+`ytpipe_search_page` with a sort order (`0` relevance, `1` newest first, `2` most viewed) and an upload date (`0` any time, `1` today, `2` this week, `3` this month, `4` this year). Both only apply to videos. YouTube's own sorting by date is gone, so newest first requests each date filter at the same time, merges and sorts the results, and returns them as one page without a continuation. Videos the date filters let through although they are older are dropped. With newest first or an upload date, `info` also says when a video was published, e.g. `3:45, 2 days ago`. Pass the same values for later pages.
+
+#### `ytpipe_report_playback`
+Tells YouTube, with the user's login, that they listened to a video from `from_sec` to `to_sec`. The video goes in their watch history, and YouTube offers to continue from `to_sec` (it doesn't keep positions for short and music videos). Call it now and then while playing, always with the part since the last call, and with the same `play_id` for one playback. Set `stopped` when it is paused or stopped, and use a new `play_id` after that: YouTube only reliably saves the position then. Returns `1`, or `0` with a reason. This is the only function that uses the login without YouTube having refused something first.
 
 #### `ytpipe_expand_url`
 Expands a link into its videos, calling `callback` once per video (`kind` is always 1), up to `max_items` (`<= 0` means 5000). Writes the playlist, mix or channel name to `out_title`. For a single-video link it returns 1 and calls the callback once with only the `id` filled in and an empty title; resolve the details with `ytpipe_get_video_info`. Returns the number of videos, or `-1` on error, with a readable message in `out_error` (for example "Not a YouTube link", "Playlist is empty or private", or YouTube's own alert text). This can take several seconds for large playlists, since each page of about 100 is a separate request.
@@ -431,7 +446,7 @@ This only works as long as YouTube keeps handing those app clients plain links. 
 
 ## Privacy
 
-- No sign-in by default. Cookies are used only if the host sets them up, and only for what YouTube refuses to give without them. They are never written to disk by the library, apart from the short-lived copy of the browser's database.
+- No sign-in by default. Cookies are used only if the host sets them up, and only for what YouTube refuses to give without them, or for `ytpipe_report_playback`. They are never written to disk by the library, apart from the short-lived copy of the browser's database.
 - It only talks to YouTube's own servers: `www.youtube.com`, `youtubei.googleapis.com` and `*.googlevideo.com`. There is no server of ours in between, and no tracking.
 - Without cookies, YouTube sees an anonymous app session, nothing tied to the user. The visitor token is kept only in memory and never written to disk.
 

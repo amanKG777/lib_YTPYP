@@ -154,6 +154,37 @@ pub extern "C" fn ytpipe_check_cookies(out_error: *mut c_char, out_error_max: us
     })
 }
 
+/// Tells YouTube that the signed-in user listened to a video from `from_sec` to `to_sec`. It goes in
+/// their watch history, and YouTube offers to continue from `to_sec`. Use one `play_id` for all calls
+/// about the same playback, and another for the next. `stopped` (!= 0) says that it was paused or stopped
+/// there. Needs cookies. Blocks on the network.
+/// Returns 1, or 0 with the reason in `out_error`.
+#[no_mangle]
+pub extern "C" fn ytpipe_report_playback(
+    video_id: *const c_char,
+    play_id: u32,
+    from_sec: f64,
+    to_sec: f64,
+    stopped: i32,
+    out_error: *mut c_char,
+    out_error_max: usize,
+) -> i32 {
+    guard(0, || {
+        copy_to_c_buf("", out_error, out_error_max);
+        let id = unsafe { c_str_arg(video_id) }.and_then(innertube::extract_video_id);
+        let result = id
+            .ok_or_else(|| "Not a YouTube video".to_string())
+            .and_then(|id| innertube::report_playback(&id, play_id, from_sec, to_sec, stopped != 0));
+        match result {
+            Ok(()) => 1,
+            Err(e) => {
+                copy_to_c_buf(&e, out_error, out_error_max);
+                0
+            }
+        }
+    })
+}
+
 /// Extracts an 11-char YouTube video ID from a URL, URI, or ID string.
 /// Returns 1 on success, 0 on failure.
 #[no_mangle]
@@ -375,6 +406,25 @@ pub extern "C" fn ytpipe_search_page(
     out_continuation: *mut c_char,
     out_continuation_max: usize,
 ) -> i32 {
+    ytpipe_search_page_ex(query, kind, 0, 0, continuation, callback, user_data, out_continuation, out_continuation_max)
+}
+
+/// Like `ytpipe_search_page`, with a sort order (0 relevance, 1 newest first, 2 most viewed) and an
+/// upload date (0 any time, 1 today, 2 this week, 3 this month, 4 this year). Both only apply to
+/// videos. Newest first gives one larger page without a continuation. With either newest first or
+/// an upload date, `info` also says when a video was published. Pass the same values for later pages.
+#[no_mangle]
+pub extern "C" fn ytpipe_search_page_ex(
+    query: *const c_char,
+    kind: i32,
+    sort: i32,
+    uploaded: i32,
+    continuation: *const c_char,
+    callback: Option<ItemCallback>,
+    user_data: *mut c_void,
+    out_continuation: *mut c_char,
+    out_continuation_max: usize,
+) -> i32 {
     guard(-1, || {
         copy_to_c_buf("", out_continuation, out_continuation_max);
         let query_str = unsafe { c_str_arg(query) }.unwrap_or("");
@@ -383,8 +433,9 @@ pub extern "C" fn ytpipe_search_page(
             return -1;
         }
         let Some(kind) = browse::ItemKind::from_i32(kind) else { return -1 };
+        let Some(options) = browse::SearchOptions::from_i32(sort, uploaded) else { return -1 };
 
-        match browse::search_page(query_str, kind, cont) {
+        match browse::search_page_with(query_str, kind, options, cont) {
             Ok(page) => {
                 emit_items(&page.items, callback, user_data);
                 if let Some(tok) = page.continuation {
