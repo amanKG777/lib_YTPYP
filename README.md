@@ -72,6 +72,8 @@ These use the same InnerTube API, this time asking the way the website does. Sea
    | 2 | `IOS` 21.03.2 (iPhone16,2, iOS 18.7.2) | `youtubei.googleapis.com/youtubei/v1/player` | Sends a `cpn`. |
    | 3 | `ANDROID_VR` 1.56.21 | `www.youtube.com/youtubei/v1/player` | No session data. |
 
+   Links of the second and third client are often rejected, or only work for about the first 1 MB, so they are checked at the start and the end before use, and the next best format is tried.
+
    Every request sets `contentCheckOk` and `racyCheckOk`, so videos behind a "this may be inappropriate" interstitial still resolve. If all three fail, the error lists each client's reason.
 
 4. **Check the answer.** The response must have `playabilityStatus.status == "OK"`, and the returned `videoId` must match the one asked for. Title, channel (`author`) and length (`lengthSeconds`) come from `videoDetails`.
@@ -88,14 +90,14 @@ These use the same InnerTube API, this time asking the way the website does. Sea
 
 ### Visitor session
 
-Before the VISIONOS request, the library calls `youtubei/v1/visitor_id` as the VISIONOS client to get an anonymous `visitorData` token, the same thing a freshly installed app does. The token is reused for 24 hours. If fetching it fails, the VISIONOS request is still tried without it.
+Before the VISIONOS request, the library calls `youtubei/v1/visitor_id` as the VISIONOS client to get an anonymous `visitorData` token, the same thing a freshly installed app does. The token is reused for 24 hours, or until YouTube asks for a login because of it or a link is rejected; then a new one is requested. If fetching it fails, the VISIONOS request is still tried without it.
 
 ### Cache rules
 
 - Keyed by video ID, held in memory for the life of the process.
 - An entry is used only while it is **less than 3 hours old** and **more than 10 minutes before** the `expire=` timestamp in the stream URL.
 - At most **256** entries; stale entries are pruned on insert, then the oldest is evicted if still full.
-- `ytpipe_invalidate_video` drops an entry, so the next lookup resolves a fresh link. Call it when `ytpipe_fetch_range` returns `-2`.
+- `ytpipe_invalidate_video` drops an entry, so the next lookup resolves a fresh link with a new visitor identity. If the link was less than a minute old, its client is avoided for that video for a minute (the first client only after a fifth failure). Call it when `ytpipe_fetch_range` returns `-2`.
 
 ---
 

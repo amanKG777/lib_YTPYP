@@ -9,6 +9,7 @@ const ANDROID_VR_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?
 
 const VISIONOS_UA: &str = "com.google.visionos.youtube/1.02(RealityDevice14,1; U; CPU visionOS 25_6_0 like Mac OS X; GB)";
 
+const STREAM_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 const TV_CLIENT_VERSION: &str = "5.20260707";
 const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 
@@ -26,6 +27,8 @@ pub struct VideoInfo {
     pub duration_seconds: u32,
     pub stream_url: String,
     pub mime_type: String,
+    /// The visitor identity the link was made for, if any.
+    pub(crate) visitor: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +107,13 @@ impl std::fmt::Display for PlayerError {
 }
 
 impl PlayerError {
+    /// YouTube wants a login, but because of who is asking rather than because of the video.
+    fn is_distrusted(&self) -> bool {
+        matches!(self, PlayerError::Refused { reason, .. }
+            if reason.starts_with("LOGIN_REQUIRED") && !reason.to_ascii_lowercase().contains("private"))
+            && !self.is_age_restriction()
+    }
+
     fn is_age_restriction(&self) -> bool {
         let PlayerError::Refused { reason, .. } = self else { return false };
         let reason = reason.to_ascii_lowercase();
@@ -117,6 +127,7 @@ type PlayerResult = Result<VideoInfo, PlayerError>;
 
 struct CacheEntry {
     info: VideoInfo,
+    client: &'static str,
     fetched_at: Instant,
     expires_unix: Option<u64>,
 }
@@ -209,11 +220,45 @@ pub fn clear_cache() {
     lock(get_cache()).clear();
 }
 
-pub fn invalidate(video_id: &str) {
-    lock(get_cache()).remove(video_id);
+/// About a third of new visitor identities are not trusted from the start (seen in December
+/// 2026). One that is trusted stays so for a long time.
+const IDENTITY_TRIES: usize = 5;
+/// A link rejected this soon after it was made never worked, rather than having expired.
+const NEVER_WORKED: Duration = Duration::from_secs(60);
+/// How long to avoid a client for a video after that.
+const AVOID_CLIENT: Duration = Duration::from_secs(60);
+
+static AVOIDED: Mutex<Vec<(String, &'static str, Instant)>> = Mutex::new(Vec::new());
+
+fn is_avoided(video_id: &str, client: &str) -> bool {
+    let mut avoided = lock(&AVOIDED);
+    avoided.retain(|(_, _, since)| since.elapsed() < AVOID_CLIENT);
+    let failures = avoided.iter().filter(|(v, c, _)| v == video_id && *c == client).count();
+    // The first client gets more chances, since a new visitor identity usually helps it.
+    failures >= if client == "VISIONOS" { IDENTITY_TRIES } else { 1 }
 }
 
-fn cache_insert(info: &VideoInfo) {
+/// With an identity YouTube has stopped trusting, new links are rejected as well. Does nothing if
+/// it was already replaced, as when several requests are refused at once.
+fn forget_visitor(distrusted: &str) {
+    let mut v = lock(VISITOR_DATA.get_or_init(|| Mutex::new(None)));
+    if v.as_ref().map_or(false, |(current, _)| current == distrusted) {
+        *v = None;
+    }
+}
+
+pub fn invalidate(video_id: &str) {
+    let removed = lock(get_cache()).remove(video_id);
+    if let Some(visitor) = removed.as_ref().and_then(|e| e.info.visitor.as_deref()) {
+        forget_visitor(visitor);
+    }
+    if let Some(entry) = removed.filter(|e| e.fetched_at.elapsed() < NEVER_WORKED) {
+        // The same client would only hand out another bad link.
+        lock(&AVOIDED).push((video_id.to_string(), entry.client, Instant::now()));
+    }
+}
+
+fn cache_insert(info: &VideoInfo, client: &'static str) {
     let expires_unix = query_param(&info.stream_url, "expire").and_then(|e| e.parse::<u64>().ok());
     let mut cache = lock(get_cache());
     cache.retain(|_, e| e.is_fresh());
@@ -230,6 +275,7 @@ fn cache_insert(info: &VideoInfo) {
         info.id.clone(),
         CacheEntry {
             info: info.clone(),
+            client,
             fetched_at: Instant::now(),
             expires_unix,
         },
@@ -246,7 +292,7 @@ pub fn get_video_info(video_id: &str) -> Result<VideoInfo, String> {
         }
     }
 
-    let clients: [(&str, fn(&str) -> PlayerResult); 3] = [
+    let clients: [(&'static str, fn(&str) -> PlayerResult); 3] = [
         ("VISIONOS", fetch_via_visionos),
         ("IOS", fetch_via_ios),
         ("ANDROID_VR", fetch_via_android_vr),
@@ -256,9 +302,14 @@ pub fn get_video_info(video_id: &str) -> Result<VideoInfo, String> {
     let mut refused: Option<Details> = None;
     let mut age_restricted = false;
     for (name, fetch) in clients {
+        if is_avoided(video_id, name) {
+            errors.push(format!("{}: its link was rejected", name));
+            refused.get_or_insert_with(Details::default);
+            continue;
+        }
         match fetch(video_id) {
             Ok(info) => {
-                cache_insert(&info);
+                cache_insert(&info, name);
                 return Ok(info);
             }
             Err(e) => {
@@ -281,7 +332,7 @@ pub fn get_video_info(video_id: &str) -> Result<VideoInfo, String> {
     if let Some(details) = refused.filter(|_| crate::auth::is_configured()) {
         match fetch_signed_in(video_id, details) {
             Ok(info) => {
-                cache_insert(&info);
+                cache_insert(&info, "TV");
                 return Ok(info);
             }
             Err(e) => {
@@ -390,14 +441,30 @@ fn get_visitor_data() -> Result<String, String> {
     Ok(vd)
 }
 
+/// The only app client whose links work for the whole file (the others' usually stop after about
+/// 1 MB), and only with a visitor identity YouTube trusts. So it is worth trying a new one.
 fn fetch_via_visionos(video_id: &str) -> PlayerResult {
-    let visitor_data = get_visitor_data().unwrap_or_default();
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        let visitor = get_visitor_data().unwrap_or_default();
+        match visionos_request(video_id, &visitor) {
+            Err(e) if e.is_distrusted() && tried < IDENTITY_TRIES => {
+                eprintln!("[ytpipe_core] Trying {} with a new visitor identity: {}", video_id, e);
+                forget_visitor(&visitor);
+            }
+            result => return result.map(|info| VideoInfo { visitor: Some(visitor), ..info }),
+        }
+    }
+}
+
+fn visionos_request(video_id: &str, visitor_data: &str) -> PlayerResult {
     let t_param = random_string(12);
     let cpn = random_string(16);
 
     let mut client = visionos_client_context();
     if !visitor_data.is_empty() {
-        client["visitorData"] = serde_json::Value::String(visitor_data);
+        client["visitorData"] = serde_json::Value::String(visitor_data.to_string());
     }
 
     let payload = serde_json::json!({
@@ -470,7 +537,7 @@ fn fetch_via_ios(video_id: &str) -> PlayerResult {
         .into_json()
         .map_err(|e| format!("Failed to parse response JSON: {}", e))?;
 
-    parse_player_response(video_id, &cpn, &json)
+    parse_checked_response(video_id, &cpn, &json)
 }
 
 fn fetch_via_android_vr(video_id: &str) -> PlayerResult {
@@ -499,7 +566,7 @@ fn fetch_via_android_vr(video_id: &str) -> PlayerResult {
         .into_json()
         .map_err(|e| format!("Failed to parse response JSON: {}", e))?;
 
-    parse_player_response(video_id, "", &json)
+    parse_checked_response(video_id, "", &json)
 }
 
 /// Resolves a video with the user's login. `details` is what is already known about it.
@@ -692,6 +759,40 @@ fn format_rank(f: &serde_json::Value) -> (bool, bool, u64) {
 }
 
 fn parse_player_response(video_id: &str, cpn: &str, json: &serde_json::Value) -> PlayerResult {
+    parse_response(video_id, cpn, json, |_| true)
+}
+
+/// For the backup clients: YouTube's servers reject some of the links these are given, so use
+/// the best one that works.
+fn parse_checked_response(video_id: &str, cpn: &str, json: &serde_json::Value) -> PlayerResult {
+    parse_response(video_id, cpn, json, link_works)
+}
+
+/// Asks for the start and the end, since some links only give out the first part of a file.
+/// Only the answer's headers are waited for.
+fn link_works(url: &str) -> bool {
+    let size = query_param(url, "clen").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let mut ranges = vec![(0, 1024 * 1024 - 1)];
+    if size > 1024 * 1024 {
+        ranges.push((size - 1024, size - 1));
+    }
+    ranges.into_iter().all(|(start, end)| {
+        let answer = get_stream_agent()
+            .get(url)
+            .set("User-Agent", STREAM_UA)
+            .set("Range", &format!("bytes={}-{}", start, end))
+            .call();
+        // A network problem says nothing about the link.
+        !matches!(answer, Err(ureq::Error::Status(..)))
+    })
+}
+
+fn parse_response(
+    video_id: &str,
+    cpn: &str,
+    json: &serde_json::Value,
+    usable: impl Fn(&str) -> bool,
+) -> PlayerResult {
     let status = json["playabilityStatus"]["status"].as_str().unwrap_or("UNKNOWN");
 
     if status != "OK" {
@@ -717,14 +818,22 @@ fn parse_player_response(video_id: &str, cpn: &str, json: &serde_json::Value) ->
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
 
-    let fmt = json["streamingData"]["adaptiveFormats"]
+    let mut formats: Vec<&serde_json::Value> = json["streamingData"]["adaptiveFormats"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|f| f["mimeType"].as_str().unwrap_or("").starts_with("audio/"))
         .filter(|f| f["url"].as_str().is_some())
-        .max_by_key(|f| format_rank(f))
-        .ok_or_else(|| "No direct playable audio streams found in response".to_string())?;
+        .collect();
+    if formats.is_empty() {
+        return Err("No direct playable audio streams found in response".to_string().into());
+    }
+    formats.sort_by_key(|f| std::cmp::Reverse(format_rank(f)));
+    let with_cpn = |f: &serde_json::Value| format!("{}&cpn={}", f["url"].as_str().unwrap_or_default(), cpn);
+    let fmt = formats.into_iter().find(|f| usable(&with_cpn(f))).ok_or_else(|| PlayerError::Refused {
+        reason: "OK (but all its links were rejected)".to_string(),
+        details: Details::from_response(json),
+    })?;
 
     let mut raw_url = fmt["url"].as_str().unwrap_or_default().to_string();
     let mime_type = fmt["mimeType"].as_str().unwrap_or("audio/webm").to_string();
@@ -759,6 +868,7 @@ fn parse_player_response(video_id: &str, cpn: &str, json: &serde_json::Value) ->
         duration_seconds: duration_sec,
         stream_url: raw_url,
         mime_type,
+        visitor: None,
     })
 }
 
@@ -798,7 +908,7 @@ pub fn fetch_range(url: &str, start: u64, end: u64, out: &mut [u8]) -> Result<(u
 
     let resp = match get_stream_agent()
         .get(url)
-        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .set("User-Agent", STREAM_UA)
         .set("Range", &range_header)
         .call()
     {
@@ -928,10 +1038,118 @@ mod tests {
     fn refusals_are_recognised() {
         assert!(refusal("LOGIN_REQUIRED", "Sign in to confirm your age").is_age_restriction());
         assert!(refusal("LOGIN_REQUIRED", "This video may be inappropriate for some users.").is_age_restriction());
-        assert!(!refusal("LOGIN_REQUIRED", "Sign in to confirm you're not a bot").is_age_restriction());
+        let bot = refusal("LOGIN_REQUIRED", "Sign in to confirm you're not a bot");
+        assert!(!bot.is_age_restriction() && bot.is_distrusted());
+        assert!(!refusal("LOGIN_REQUIRED", "Sign in to confirm your age").is_distrusted());
+        assert!(!refusal("LOGIN_REQUIRED", "This video is private").is_distrusted());
+        assert!(!refusal("UNPLAYABLE", "Video unavailable").is_distrusted());
         assert!(!PlayerError::Other("confirm your age".into()).is_age_restriction());
         let PlayerError::Refused { details, .. } = refusal("LOGIN_REQUIRED", "x") else { panic!() };
         assert_eq!((details.title.as_deref(), details.duration_seconds), (Some("T"), Some(142)));
+    }
+
+    #[test]
+    fn next_best_format_is_used_when_a_link_is_rejected() {
+        let f = |mime: &str, rate: u32| serde_json::json!({ "mimeType": mime, "bitrate": rate, "url": format!("https://h/v?r={}", rate) });
+        let json = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "adaptiveFormats": [f("audio/webm", 50), f("audio/mp4", 130), f("audio/webm", 160), f("video/mp4", 900)] }
+        });
+        let pick = |usable: fn(&str) -> bool| parse_response("dQw4w9WgXcQ", "c", &json, usable);
+        assert!(pick(|_| true).unwrap().stream_url.contains("r=160"));
+        let second = pick(|u| !u.contains("r=160")).unwrap();
+        assert!(second.stream_url.contains("r=130") && second.mime_type == "audio/mp4");
+        assert!(matches!(pick(|_| false), Err(PlayerError::Refused { .. })));
+    }
+
+    #[test]
+    fn client_with_a_dead_link_is_avoided() {
+        let info = VideoInfo {
+            id: "avoidtest01".into(),
+            title: String::new(),
+            channel: String::new(),
+            duration_seconds: 0,
+            stream_url: "https://h/v".into(),
+            mime_type: String::new(),
+            visitor: None,
+        };
+        cache_insert(&info, "IOS");
+        invalidate("avoidtest01");
+        assert!(is_avoided("avoidtest01", "IOS"));
+        assert!(!is_avoided("avoidtest01", "VISIONOS") && !is_avoided("avoidtest02", "IOS"));
+        for _ in 1..IDENTITY_TRIES {
+            cache_insert(&info, "VISIONOS");
+            invalidate("avoidtest01");
+            assert!(!is_avoided("avoidtest01", "VISIONOS"), "gets more chances");
+        }
+        cache_insert(&info, "VISIONOS");
+        invalidate("avoidtest01");
+        assert!(is_avoided("avoidtest01", "VISIONOS"));
+    }
+
+    #[test]
+    fn only_the_distrusted_identity_is_forgotten() {
+        let set = |v: &str| *lock(VISITOR_DATA.get_or_init(|| Mutex::new(None))) = Some((v.into(), Instant::now()));
+        let known = || lock(VISITOR_DATA.get_or_init(|| Mutex::new(None))).is_some();
+        set("new");
+        forget_visitor("old");
+        assert!(known(), "it was already replaced");
+        forget_visitor("new");
+        assert!(!known(), "replaced at once, however new it is");
+    }
+
+    /// Whole songs must be readable. YouTube now and then rejects a good link partway, which has to
+    /// be solved by at most five new ones, as foo_ytpyp does.
+    #[test]
+    #[ignore = "hits the network; run with --ignored"]
+    fn live_whole_song() {
+        for id in ["MbJ72KO5khs", "DcKXiQOagZ8", "HsUATh_Nc2U"] {
+            let t = Instant::now();
+            let mut info = get_video_info(id).expect("resolve");
+            println!("{} after {:?}, client {:?}", info.title, t.elapsed(), query_param(&info.stream_url, "c"));
+            let mut buf = vec![0u8; 1 << 20];
+            let (mut at, mut total, mut new_links) = (0u64, 1u64, 0);
+            while at < total {
+                match fetch_range(&info.stream_url, at, at + (1 << 20) - 1, &mut buf) {
+                    Ok((n, size)) => {
+                        assert!(total == 1 || size == total, "a different file");
+                        (at, total) = (at + n as u64, size);
+                    }
+                    Err(FetchError::Expired(e)) if new_links < 5 => {
+                        println!("  at {}: {}", at, e);
+                        new_links += 1;
+                        invalidate(id);
+                        info = get_video_info(id).expect("new link");
+                    }
+                    Err(e) => panic!("at {}: {}", at, e),
+                }
+            }
+            println!("  read all {} bytes with {} new links", total, new_links);
+        }
+    }
+
+    /// The iPhone client hands out dead links for this video; what is chosen must stream.
+    #[test]
+    #[ignore = "hits the network; run with --ignored"]
+    fn live_backup_client_links_work() {
+        for id in ["MbJ72KO5khs", "DcKXiQOagZ8"] {
+            let t = Instant::now();
+            match fetch_via_ios(id) {
+                Ok(info) => {
+                    println!("{}: {} after {:?}", info.title, info.mime_type, t.elapsed());
+                    let mut buf = vec![0u8; 1 << 20];
+                    let (_, total) = fetch_range(&info.stream_url, 0, (1 << 20) - 1, &mut buf).expect("start");
+                    for part in 1..4 {
+                        let at = total * part / 4;
+                        fetch_range(&info.stream_url, at, at + 99_999, &mut buf).expect("later part");
+                    }
+                }
+                Err(e) => {
+                    println!("{}: {} after {:?}", id, e, t.elapsed());
+                    assert!(matches!(e, PlayerError::Refused { .. }));
+                }
+            }
+        }
     }
 
     #[test]

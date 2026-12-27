@@ -11,6 +11,12 @@
 - `ytpipe_set_cache_dir`: where to keep the prepared player script between runs.
 - An embedded JavaScript engine (QuickJS-ng) running yt-dlp's solver, used only for videos that need cookies.
 
+### Fixed
+
+- When YouTube doubts a visitor ("Sign in to confirm you're not a bot") or rejects a link, a new visitor identity is requested. Before, the same one was used for up to 24 hours.
+- The iPhone and Android VR clients are often given links that don't work, or only for about the first 1 MB. Their links are now checked at both ends, and the next best format or client is used instead.
+- A client whose new link is rejected straight away is avoided for that video for a minute.
+
 ### Changed
 
 - An age-restricted video is reported after the first refusal instead of trying every app client.

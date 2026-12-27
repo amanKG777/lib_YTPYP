@@ -466,7 +466,7 @@ mod tests {
     fn live_player_survives_restart() {
         let _alone = lock(&GLOBAL_PLAYER_TEST);
         let dir = std::env::temp_dir().join(format!("ytpipe-restart-{}", std::process::id()));
-        set_cache_dir(Some(dir.clone()));
+        *lock(state()) = State { cache_dir: Some(dir.clone()), ..State::default() };
         let t = Instant::now();
         let id = player().unwrap().id.clone();
         println!("first preparation {:?}", t.elapsed());
