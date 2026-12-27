@@ -1,0 +1,2 @@
+# Third-party files are kept exactly as released.
+vendor/** -text

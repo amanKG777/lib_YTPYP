@@ -72,14 +72,27 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
-fn web_post(endpoint: &str, mut body: Value) -> Result<Value, String> {
+/// Who a request is made as. Anonymous unless that has already failed.
+type Login<'a> = Option<&'a crate::auth::Session>;
+
+fn web_post(endpoint: &str, body: Value) -> Result<Value, String> {
+    web_post_as(None, endpoint, body)
+}
+
+fn web_post_as(login: Login, endpoint: &str, mut body: Value) -> Result<Value, String> {
     body["context"] = serde_json::json!({
         "client": { "clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US" }
     });
-    let url = format!("https://www.youtube.com/youtubei/v1/{}?key={}&prettyPrint=false", endpoint, API_KEY);
-    agent()
-        .post(&url)
-        .set("Content-Type", "application/json")
+    let request = match login {
+        Some(session) => session
+            .post(&format!("{}?prettyPrint=false", endpoint))
+            .set("X-YouTube-Client-Name", "1")
+            .set("X-YouTube-Client-Version", WEB_CLIENT_VERSION),
+        None => agent()
+            .post(&format!("https://www.youtube.com/youtubei/v1/{}?key={}&prettyPrint=false", endpoint, API_KEY))
+            .set("Content-Type", "application/json"),
+    };
+    request
         .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .send_json(body)
         .map_err(|e| format!("{} request failed: {}", endpoint, e))?
@@ -87,12 +100,22 @@ fn web_post(endpoint: &str, mut body: Value) -> Result<Value, String> {
         .map_err(|e| format!("Failed to parse {} response: {}", endpoint, e))
 }
 
+/// Details of a video as the signed-in user sees them.
+pub(crate) fn signed_in_player(session: &crate::auth::Session, video_id: &str) -> Result<Value, String> {
+    web_post_as(Some(session), "player", serde_json::json!({ "videoId": video_id }))
+}
+
 fn is_channel_id(s: &str) -> bool {
     s.len() == 24 && s.starts_with("UC") && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 fn is_playlist_id(s: &str) -> bool {
-    s.len() >= 12 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    is_personal_playlist(s) || s.len() >= 12 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// Liked videos and Watch later, which only exist for a signed-in user.
+fn is_personal_playlist(id: &str) -> bool {
+    id == "LL" || id == "WL"
 }
 
 /// Path of a youtube.com URL (no scheme/host/query), or None if it isn't a YouTube page URL.
@@ -387,8 +410,22 @@ fn expand_playlist(list_id: &str, max_items: usize) -> Result<(String, Vec<Item>
     if list_id.starts_with("RD") {
         return expand_mix(list_id, max_items);
     }
+    let anonymous = if is_personal_playlist(list_id) {
+        Err("This playlist needs a YouTube login, and no cookies are set up".to_string())
+    } else {
+        expand_playlist_as(None, list_id, max_items)
+    };
+    match anonymous {
+        Err(_) if crate::auth::is_configured() => {
+            let session = crate::auth::session().map_err(|e| format!("Playlist is private or unavailable. {}", e))?;
+            expand_playlist_as(Some(&*session), list_id, max_items)
+        }
+        result => result,
+    }
+}
 
-    let first = web_post("browse", serde_json::json!({ "browseId": format!("VL{}", list_id) }))?;
+fn expand_playlist_as(login: Login, list_id: &str, max_items: usize) -> Result<(String, Vec<Item>), String> {
+    let first = web_post_as(login, "browse", serde_json::json!({ "browseId": format!("VL{}", list_id) }))?;
     if let Some(alert) = find_first(&first, "alertRenderer") {
         let msg = text_of(&alert["text"]);
         if first["contents"].is_null() {
@@ -412,7 +449,7 @@ fn expand_playlist(list_id: &str, max_items: usize) -> Result<(String, Vec<Item>
             break;
         }
         let Some(tok) = page.continuation.take() else { break };
-        let json = web_post("browse", serde_json::json!({ "continuation": tok }))?;
+        let json = web_post_as(login, "browse", serde_json::json!({ "continuation": tok }))?;
         collect(&json, Some(ItemKind::Video), &mut page, &mut seen);
         if page.items.is_empty() {
             break;
@@ -462,6 +499,8 @@ mod tests {
         use UrlTarget::*;
         let cases = [
             ("https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", Some(Playlist("PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI".into()))),
+            ("https://www.youtube.com/playlist?list=LL", Some(Playlist("LL".into()))),
+            ("https://www.youtube.com/playlist?list=XX", None),
             ("https://music.youtube.com/playlist?list=OLAK5uy_abcdefghijklmnop", Some(Playlist("OLAK5uy_abcdefghijklmnop".into()))),
             ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ", Some(Video("dQw4w9WgXcQ".into()))),
             ("https://www.youtube.com/channel/UCtFOW7jJXChfFNoucRFqRmw/videos", Some(Channel("UCtFOW7jJXChfFNoucRFqRmw".into()))),

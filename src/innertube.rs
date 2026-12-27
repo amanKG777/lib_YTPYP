@@ -9,6 +9,9 @@ const ANDROID_VR_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?
 
 const VISIONOS_UA: &str = "com.google.visionos.youtube/1.02(RealityDevice14,1; U; CPU visionOS 25_6_0 like Mac OS X; GB)";
 
+const TV_CLIENT_VERSION: &str = "5.20260707";
+const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+
 // Never trust a cached stream URL longer than this, even if `expire=` says otherwise.
 const MAX_CACHE_AGE: Duration = Duration::from_secs(3 * 3600);
 // Treat a URL as expired this long before its `expire=` timestamp.
@@ -49,6 +52,69 @@ impl std::fmt::Display for FetchError {
     }
 }
 
+/// What YouTube says about a video even when it refuses to play it.
+#[derive(Debug, Clone, Default)]
+struct Details {
+    title: Option<String>,
+    channel: Option<String>,
+    duration_seconds: Option<u32>,
+}
+
+impl Details {
+    fn from_response(json: &serde_json::Value) -> Self {
+        let d = &json["videoDetails"];
+        let text = |key: &str| d[key].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        Details {
+            title: text("title"),
+            channel: text("author"),
+            duration_seconds: text("lengthSeconds").and_then(|s| s.parse().ok()),
+        }
+    }
+
+    fn or(self, other: Details) -> Self {
+        Details {
+            title: self.title.or(other.title),
+            channel: self.channel.or(other.channel),
+            duration_seconds: self.duration_seconds.or(other.duration_seconds),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PlayerError {
+    /// YouTube answered, but won't play the video.
+    Refused { reason: String, details: Details },
+    /// Network problems and the like.
+    Other(String),
+}
+
+impl From<String> for PlayerError {
+    fn from(e: String) -> Self {
+        PlayerError::Other(e)
+    }
+}
+
+impl std::fmt::Display for PlayerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlayerError::Refused { reason, .. } => write!(f, "Playability status: {}", reason),
+            PlayerError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl PlayerError {
+    fn is_age_restriction(&self) -> bool {
+        let PlayerError::Refused { reason, .. } = self else { return false };
+        let reason = reason.to_ascii_lowercase();
+        ["confirm your age", "age-restricted", "inappropriate for some users", "age_verification", "age_check"]
+            .iter()
+            .any(|s| reason.contains(s))
+    }
+}
+
+type PlayerResult = Result<VideoInfo, PlayerError>;
+
 struct CacheEntry {
     info: VideoInfo,
     fetched_at: Instant,
@@ -70,7 +136,7 @@ impl CacheEntry {
 static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
 
 /// Lock a mutex, recovering from poisoning instead of panicking (panics must never cross the C ABI).
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -138,6 +204,11 @@ pub fn extract_video_id(input: &str) -> Option<String> {
     None
 }
 
+/// Forget all resolved links, e.g. because the login changed.
+pub fn clear_cache() {
+    lock(get_cache()).clear();
+}
+
 pub fn invalidate(video_id: &str) {
     lock(get_cache()).remove(video_id);
 }
@@ -175,13 +246,15 @@ pub fn get_video_info(video_id: &str) -> Result<VideoInfo, String> {
         }
     }
 
-    let clients: [(&str, fn(&str) -> Result<VideoInfo, String>); 3] = [
+    let clients: [(&str, fn(&str) -> PlayerResult); 3] = [
         ("VISIONOS", fetch_via_visionos),
         ("IOS", fetch_via_ios),
         ("ANDROID_VR", fetch_via_android_vr),
     ];
 
     let mut errors = Vec::new();
+    let mut refused: Option<Details> = None;
+    let mut age_restricted = false;
     for (name, fetch) in clients {
         match fetch(video_id) {
             Ok(info) => {
@@ -191,8 +264,40 @@ pub fn get_video_info(video_id: &str) -> Result<VideoInfo, String> {
             Err(e) => {
                 eprintln!("[ytpipe_core] {} client failed for {}: {}", name, video_id, e);
                 errors.push(format!("{}: {}", name, e));
+                let age = e.is_age_restriction();
+                if let PlayerError::Refused { details, .. } = e {
+                    refused = Some(refused.unwrap_or_default().or(details));
+                }
+                if age {
+                    // The other app clients get the same answer, so don't spend time on them.
+                    age_restricted = true;
+                    break;
+                }
             }
         }
+    }
+
+    // Only now, when YouTube has said no to an anonymous request, is the user's login used.
+    if let Some(details) = refused.filter(|_| crate::auth::is_configured()) {
+        match fetch_signed_in(video_id, details) {
+            Ok(info) => {
+                cache_insert(&info);
+                return Ok(info);
+            }
+            Err(e) => {
+                let e = match e {
+                    PlayerError::Refused { reason, .. } => reason,
+                    PlayerError::Other(e) => e,
+                };
+                return Err(format!("Video {} needs a YouTube login, but that failed: {}", video_id, e));
+            }
+        }
+    }
+    if age_restricted {
+        return Err(format!(
+            "Video {} is age-restricted. YouTube only plays it with the cookies of a signed-in account, and none are set up",
+            video_id
+        ));
     }
 
     Err(format!(
@@ -224,7 +329,7 @@ fn random_string(len: usize) -> String {
     out
 }
 
-fn api_agent() -> &'static ureq::Agent {
+pub(crate) fn api_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
@@ -285,7 +390,7 @@ fn get_visitor_data() -> Result<String, String> {
     Ok(vd)
 }
 
-fn fetch_via_visionos(video_id: &str) -> Result<VideoInfo, String> {
+fn fetch_via_visionos(video_id: &str) -> PlayerResult {
     let visitor_data = get_visitor_data().unwrap_or_default();
     let t_param = random_string(12);
     let cpn = random_string(16);
@@ -332,7 +437,7 @@ fn fetch_via_visionos(video_id: &str) -> Result<VideoInfo, String> {
     parse_player_response(video_id, &cpn, &json)
 }
 
-fn fetch_via_ios(video_id: &str) -> Result<VideoInfo, String> {
+fn fetch_via_ios(video_id: &str) -> PlayerResult {
     let cpn = random_string(16);
     let payload = serde_json::json!({
         "context": {
@@ -368,7 +473,7 @@ fn fetch_via_ios(video_id: &str) -> Result<VideoInfo, String> {
     parse_player_response(video_id, &cpn, &json)
 }
 
-fn fetch_via_android_vr(video_id: &str) -> Result<VideoInfo, String> {
+fn fetch_via_android_vr(video_id: &str) -> PlayerResult {
     let payload = serde_json::json!({
         "context": {
             "client": {
@@ -397,6 +502,177 @@ fn fetch_via_android_vr(video_id: &str) -> Result<VideoInfo, String> {
     parse_player_response(video_id, "", &json)
 }
 
+/// Resolves a video with the user's login. `details` is what is already known about it.
+fn fetch_signed_in(video_id: &str, details: Details) -> PlayerResult {
+    let session = crate::auth::session()?;
+    // The TV client leaves out the title. It is only still unknown for private videos.
+    let details = if details.title.is_none() {
+        let known = crate::browse::signed_in_player(&session, video_id).map(|json| Details::from_response(&json));
+        details.or(known.unwrap_or_default())
+    } else {
+        details
+    };
+    match fetch_via_tv(video_id, Some(&session), &details) {
+        // Browsers renew their cookies from time to time, so try once with fresh ones.
+        Err(PlayerError::Refused { .. }) if crate::auth::discard(&session) => {
+            fetch_via_tv(video_id, Some(&*crate::auth::session()?), &details)
+        }
+        result => result,
+    }
+}
+
+/// The TV client accepts a login, unlike the app clients. Its links are scrambled.
+fn fetch_via_tv(video_id: &str, session: Option<&crate::auth::Session>, details: &Details) -> PlayerResult {
+    let result = tv_request(video_id, session, details, &crate::solver::player()?);
+    // YouTube says this when it no longer accepts the player version.
+    let outdated = matches!(&result, Err(PlayerError::Refused { reason, .. }) if reason.contains("needs to be reloaded"));
+    if outdated && crate::solver::refresh()? {
+        return tv_request(video_id, session, details, &crate::solver::player()?);
+    }
+    result
+}
+
+/// How long YouTube holds back the links because of an ad before the video. Asking sooner is
+/// answered with HTTP 403.
+fn ad_wait(json: &serde_json::Value) -> Duration {
+    fn seconds(renderer: &serde_json::Value) -> f64 {
+        let video = &renderer["instreamVideoAdRenderer"];
+        let number = |v: &serde_json::Value| v.as_f64().or_else(|| v.as_str()?.parse().ok());
+        // A skippable ad only has to be waited for until it can be skipped.
+        if let Some(ms) = number(&video["skipOffsetMilliseconds"]) {
+            return ms / 1000.0;
+        }
+        video["playerVars"]
+            .as_str()
+            .and_then(|vars| vars.split('&').find_map(|kv| kv.strip_prefix("length_seconds=")))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0)
+    }
+    let mut total = 0.0;
+    for p in json["adPlacements"].as_array().into_iter().flatten().map(|p| &p["adPlacementRenderer"]) {
+        if p["config"]["adPlacementConfig"]["kind"] == "AD_PLACEMENT_KIND_START" {
+            total += seconds(&p["renderer"]);
+        }
+    }
+    for slot in json["adSlots"].as_array().into_iter().flatten().map(|s| &s["adSlotRenderer"]) {
+        if slot["adSlotMetadata"]["triggerEvent"] == "SLOT_TRIGGER_EVENT_BEFORE_CONTENT" {
+            let layout = |l: &serde_json::Value| l["playerBytesAdLayoutRenderer"]["renderingContent"].clone();
+            let content = layout(&slot["fulfillmentContent"]["fulfilledLayout"]);
+            total += seconds(&content);
+            let several = &content["playerBytesSequentialLayoutRenderer"]["sequentialLayouts"];
+            total += several.as_array().into_iter().flatten().map(|l| seconds(&layout(l))).sum::<f64>();
+        }
+    }
+    if total > 0.0 {
+        // A little extra, because being early costs far more than being late.
+        Duration::from_secs_f64((total + 0.5).min(60.0))
+    } else {
+        Duration::ZERO
+    }
+}
+
+fn tv_request(
+    video_id: &str,
+    session: Option<&crate::auth::Session>,
+    details: &Details,
+    player: &std::sync::Arc<crate::solver::Player>,
+) -> PlayerResult {
+    let cpn = random_string(16);
+    let visitor_data = match session.and_then(|s| s.visitor_data()) {
+        Some(v) => v.to_string(),
+        None => get_visitor_data().unwrap_or_default(),
+    };
+    let mut client = serde_json::json!({
+        "clientName": "TVHTML5",
+        "clientVersion": TV_CLIENT_VERSION,
+        "userAgent": TV_UA,
+        "hl": "en",
+        "utcOffsetMinutes": 0
+    });
+    if !visitor_data.is_empty() {
+        client["visitorData"] = serde_json::Value::String(visitor_data.clone());
+    }
+    let payload = serde_json::json!({
+        "context": { "client": client },
+        "videoId": video_id,
+        "cpn": cpn,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "playbackContext": {
+            "contentPlaybackContext": {
+                "html5Preference": "HTML5_PREF_WANTS",
+                "signatureTimestamp": player.signature_timestamp
+            },
+            // Asks for no ad before the video, like yt-dlp's use_ad_playback_context. With an ad,
+            // the links only start working once it would be over (see ad_wait).
+            "adPlaybackContext": { "pyv": true }
+        }
+    });
+
+    let endpoint = "player?prettyPrint=false";
+    let req = match session {
+        Some(s) => s.post(endpoint),
+        None => api_agent()
+            .post(&format!("https://www.youtube.com/youtubei/v1/{}", endpoint))
+            .set("Content-Type", "application/json")
+            .set("Origin", "https://www.youtube.com")
+            .set("X-Goog-Visitor-Id", &visitor_data),
+    };
+    let mut json: serde_json::Value = req
+        .set("User-Agent", TV_UA)
+        .set("X-YouTube-Client-Name", "7")
+        .set("X-YouTube-Client-Version", TV_CLIENT_VERSION)
+        .send_json(payload)
+        .map_err(|e| format!("TV player request failed: {}", e))?
+        .into_json()
+        .map_err(|e| format!("Failed to parse TV response JSON: {}", e))?;
+
+    let available_at = Instant::now() + ad_wait(&json);
+    if json["videoDetails"].is_object() {
+        let d = Details::from_response(&json).or(details.clone());
+        json["videoDetails"]["title"] = d.title.into();
+        json["videoDetails"]["author"] = d.channel.into();
+        json["videoDetails"]["lengthSeconds"] = d.duration_seconds.map(|s| s.to_string()).into();
+    }
+
+    // Unscramble just the format that will be played, then handle it like the other clients'.
+    let best = json["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["mimeType"].as_str().unwrap_or("").starts_with("audio/"))
+        .filter(|f| f["url"].is_string() || f["signatureCipher"].is_string())
+        .max_by_key(|f| format_rank(f))
+        .cloned();
+    if let Some(mut format) = best {
+        format["url"] = serde_json::Value::String(crate::solver::stream_url(player, &format)?);
+        json["streamingData"]["adaptiveFormats"] = serde_json::json!([format]);
+    }
+    let info = parse_player_response(video_id, &cpn, &json)?;
+    hold_back(&info.stream_url, available_at);
+    Ok(info)
+}
+
+/// Links that may not be used yet.
+static HELD_BACK: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+fn hold_back(url: &str, until: Instant) {
+    let now = Instant::now();
+    let mut held = lock(&HELD_BACK);
+    held.retain(|(_, t)| *t > now);
+    if until > now {
+        held.push((url.to_string(), until));
+    }
+}
+
+/// Waits until YouTube allows `url` to be used. Links of the normal clients never wait.
+fn wait_until_available(url: &str) {
+    let until = lock(&HELD_BACK).iter().find(|(u, _)| u == url).map(|(_, t)| *t);
+    if let Some(wait) = until.and_then(|t| t.checked_duration_since(Instant::now())) {
+        std::thread::sleep(wait);
+    }
+}
+
 /// Ranking key for an audio format; higher is better.
 /// Original-language track beats auto-dubbed ones, non-DRC beats DRC, then bitrate.
 fn format_rank(f: &serde_json::Value) -> (bool, bool, u64) {
@@ -415,20 +691,23 @@ fn format_rank(f: &serde_json::Value) -> (bool, bool, u64) {
     (is_default, !is_drc, bitrate)
 }
 
-fn parse_player_response(video_id: &str, cpn: &str, json: &serde_json::Value) -> Result<VideoInfo, String> {
+fn parse_player_response(video_id: &str, cpn: &str, json: &serde_json::Value) -> PlayerResult {
     let status = json["playabilityStatus"]["status"].as_str().unwrap_or("UNKNOWN");
 
     if status != "OK" {
         let reason = json["playabilityStatus"]["reason"]
             .as_str()
             .unwrap_or("Video unplayable");
-        return Err(format!("Playability status: {} ({})", status, reason));
+        return Err(PlayerError::Refused {
+            reason: format!("{} ({})", status, reason),
+            details: Details::from_response(json),
+        });
     }
 
     let details = &json["videoDetails"];
     if let Some(returned_id) = details["videoId"].as_str() {
         if returned_id != video_id {
-            return Err(format!("Player returned a different video ({})", returned_id));
+            return Err(format!("Player returned a different video ({})", returned_id).into());
         }
     }
     let title = details["title"].as_str().unwrap_or("Unknown Title").to_string();
@@ -514,6 +793,7 @@ pub fn fetch_range(url: &str, start: u64, end: u64, out: &mut [u8]) -> Result<(u
     if end < start {
         return Err(FetchError::Other(format!("Invalid range {}-{}", start, end)));
     }
+    wait_until_available(url);
     let range_header = format!("bytes={}-{}", start, end);
 
     let resp = match get_stream_agent()
@@ -634,6 +914,82 @@ mod tests {
         let (n2, _) = fetch_range(&info.stream_url, 1000, 1999, &mut buf).expect("range1000");
         assert_eq!(n2, 1000);
         println!("{} | {} | {} | {} bytes", info.title, info.channel, info.mime_type, total);
+    }
+
+    fn refusal(status: &str, reason: &str) -> PlayerError {
+        let json = serde_json::json!({
+            "playabilityStatus": { "status": status, "reason": reason },
+            "videoDetails": { "title": "T", "author": "A", "lengthSeconds": "142" }
+        });
+        parse_player_response("dQw4w9WgXcQ", "", &json).unwrap_err()
+    }
+
+    #[test]
+    fn refusals_are_recognised() {
+        assert!(refusal("LOGIN_REQUIRED", "Sign in to confirm your age").is_age_restriction());
+        assert!(refusal("LOGIN_REQUIRED", "This video may be inappropriate for some users.").is_age_restriction());
+        assert!(!refusal("LOGIN_REQUIRED", "Sign in to confirm you're not a bot").is_age_restriction());
+        assert!(!PlayerError::Other("confirm your age".into()).is_age_restriction());
+        let PlayerError::Refused { details, .. } = refusal("LOGIN_REQUIRED", "x") else { panic!() };
+        assert_eq!((details.title.as_deref(), details.duration_seconds), (Some("T"), Some(142)));
+    }
+
+    #[test]
+    fn ad_waits() {
+        let ad = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({ "playerVars": "a=1&length_seconds=15&b=2" });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::json!({ "instreamVideoAdRenderer": v })
+        };
+        let placement = |kind: &str, ad: &serde_json::Value| {
+            serde_json::json!({ "adPlacementRenderer": { "config": { "adPlacementConfig": { "kind": kind } }, "renderer": ad } })
+        };
+        let long = ad(serde_json::json!({}));
+        let skippable = ad(serde_json::json!({ "skipOffsetMilliseconds": 5000 }));
+        assert_eq!(ad_wait(&serde_json::json!({})), Duration::ZERO);
+        assert_eq!(ad_wait(&serde_json::json!({ "adPlacements": [placement("AD_PLACEMENT_KIND_END", &long)] })), Duration::ZERO);
+        assert_eq!(ad_wait(&serde_json::json!({ "adPlacements": [placement("AD_PLACEMENT_KIND_START", &long)] })), Duration::from_millis(15_500));
+        let layout = |c: &serde_json::Value| serde_json::json!({ "playerBytesAdLayoutRenderer": { "renderingContent": c } });
+        let several = serde_json::json!({ "playerBytesSequentialLayoutRenderer": { "sequentialLayouts": [layout(&skippable), layout(&skippable)] } });
+        let slots = serde_json::json!({ "adSlots": [{ "adSlotRenderer": {
+            "adSlotMetadata": { "triggerEvent": "SLOT_TRIGGER_EVENT_BEFORE_CONTENT" },
+            "fulfillmentContent": { "fulfilledLayout": layout(&several) } } }] });
+        assert_eq!(ad_wait(&slots), Duration::from_millis(10_500));
+    }
+
+    /// The TV client's links must stream after being unscrambled. No login involved.
+    #[test]
+    #[ignore = "hits the network; run with --ignored"]
+    fn live_tv_client() {
+        let _alone = lock(&crate::solver::GLOBAL_PLAYER_TEST);
+        let t = Instant::now();
+        crate::solver::player().expect("player script");
+        println!("player script ready after {:?}", t.elapsed());
+        // Just one: YouTube soon asks anonymous TV clients to prove they aren't a bot.
+        for id in ["dQw4w9WgXcQ"] {
+            let t = Instant::now();
+            let known = Details { title: Some("Known title".into()), ..Default::default() };
+            let info = fetch_via_tv(id, None, &known).expect("tv client");
+            assert!(info.title != "Unknown Title" && info.duration_seconds > 0, "{:?}", info);
+            println!("{} resolved in {:?}", info.title, t.elapsed());
+            let mut buf = vec![0u8; 50_000];
+            let (n, total) = fetch_range(&info.stream_url, 100_000, 149_999, &mut buf).expect("range");
+            assert!(n == buf.len() && total > 150_000);
+            println!("  first audio after {:?}", t.elapsed());
+            assert!(t.elapsed() < Duration::from_secs(4), "held back by an ad");
+            let t = Instant::now();
+            fetch_range(&info.stream_url, 0, 49_999, &mut buf).expect("range");
+            println!("  next piece after {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore = "hits the network; run with --ignored"]
+    fn live_age_restricted_without_cookies() {
+        let t = Instant::now();
+        let e = get_video_info("Tq92D6wQ1mg").unwrap_err();
+        println!("refused after {:?}: {}", t.elapsed(), e);
+        assert!(e.contains("age-restricted"), "{}", e);
     }
 
     #[test]

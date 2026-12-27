@@ -1,5 +1,9 @@
+pub mod auth;
 pub mod browse;
+pub mod cookies;
 pub mod innertube;
+mod js;
+pub mod solver;
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
@@ -61,6 +65,93 @@ unsafe fn c_str_arg<'a>(p: *const c_char) -> Option<&'a str> {
         return None;
     }
     CStr::from_ptr(p).to_str().ok()
+}
+
+thread_local! {
+    static LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn set_last_error(e: String) {
+    LAST_ERROR.with(|l| *l.borrow_mut() = e);
+}
+
+/// Writes why the last `ytpipe_get_video_info`/`_ex` call on this thread failed.
+#[no_mangle]
+pub extern "C" fn ytpipe_last_error(out: *mut c_char, out_max: usize) {
+    guard((), || LAST_ERROR.with(|l| copy_to_c_buf(&l.borrow(), out, out_max)))
+}
+
+/// Directory for the prepared player script (created when needed), so it survives restarts.
+/// Call before `ytpipe_set_cookies_*`. NULL or empty turns saving off. Cookies are never saved.
+#[no_mangle]
+pub extern "C" fn ytpipe_set_cache_dir(dir: *const c_char) {
+    guard((), || {
+        let dir = unsafe { c_str_arg(dir) }.filter(|d| !d.is_empty());
+        solver::set_cache_dir(dir.map(Into::into));
+    })
+}
+
+fn set_cookie_source(source: Option<cookies::Source>) {
+    let enabled = source.is_some();
+    auth::set_source(source);
+    innertube::clear_cache();
+    if enabled {
+        solver::prewarm();
+    }
+}
+
+/// Use the YouTube login of a browser for videos that need one. `spec` is yt-dlp's
+/// `BROWSER[:PROFILE][::CONTAINER]`, e.g. "firefox" or "firefox:my_profile".
+/// Returns 1, or 0 if `spec` is not valid (message in `out_error`). Doesn't read the cookies yet.
+#[no_mangle]
+pub extern "C" fn ytpipe_set_cookies_from_browser(spec: *const c_char, out_error: *mut c_char, out_error_max: usize) -> i32 {
+    guard(0, || {
+        copy_to_c_buf("", out_error, out_error_max);
+        match cookies::parse_browser(unsafe { c_str_arg(spec) }.unwrap_or("")) {
+            Ok(source) => {
+                set_cookie_source(Some(source));
+                1
+            }
+            Err(e) => {
+                set_cookie_source(None);
+                copy_to_c_buf(&e, out_error, out_error_max);
+                0
+            }
+        }
+    })
+}
+
+/// Use the YouTube login in a cookies.txt (Netscape format) file for videos that need one.
+/// Returns 1, or 0 if `path` is empty. Doesn't read the file yet.
+#[no_mangle]
+pub extern "C" fn ytpipe_set_cookies_file(path: *const c_char) -> i32 {
+    guard(0, || {
+        let path = unsafe { c_str_arg(path) }.map(str::trim).filter(|p| !p.is_empty());
+        set_cookie_source(path.map(|p| cookies::Source::File(p.into())));
+        path.is_some() as i32
+    })
+}
+
+/// Stop using cookies and forget any that were read.
+#[no_mangle]
+pub extern "C" fn ytpipe_clear_cookies() {
+    guard((), || set_cookie_source(None))
+}
+
+/// Reads the cookies and signs in, to find out whether they work. Blocks on the network.
+/// Returns 1 if YouTube accepts them, or 0 with the reason in `out_error`.
+#[no_mangle]
+pub extern "C" fn ytpipe_check_cookies(out_error: *mut c_char, out_error_max: usize) -> i32 {
+    guard(0, || match auth::session() {
+        Ok(_) => {
+            copy_to_c_buf("", out_error, out_error_max);
+            1
+        }
+        Err(e) => {
+            copy_to_c_buf(&e, out_error, out_error_max);
+            0
+        }
+    })
 }
 
 /// Extracts an 11-char YouTube video ID from a URL, URI, or ID string.
@@ -128,6 +219,7 @@ pub extern "C" fn ytpipe_get_video_info_ex(
             return 0;
         };
 
+        set_last_error(String::new());
         match innertube::get_video_info(&clean_id) {
             Ok(info) => {
                 // A truncated URL would silently fail later; report it as an error now.
@@ -148,6 +240,7 @@ pub extern "C" fn ytpipe_get_video_info_ex(
             }
             Err(e) => {
                 eprintln!("[ytpipe_core] Error fetching video info: {}", e);
+                set_last_error(e);
                 0
             }
         }

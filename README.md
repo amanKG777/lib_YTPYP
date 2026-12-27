@@ -6,7 +6,8 @@
 - fetches that audio in byte ranges, so a player can seek instantly without downloading the whole file,
 - searches YouTube for videos, playlists and channels, with paging,
 - expands playlists, mixes and channel uploads into lists of videos,
-- recognises almost any form of YouTube link.
+- recognises almost any form of YouTube link,
+- optionally uses a browser's or a cookies.txt file's YouTube login for videos that can't be had without one.
 
 It exposes a plain C interface and builds as a static library (`ytpipe_core.lib`) and a DLL, so any native program can use it. It was written for [foo_ytpyp](https://github.com/amanKG777/foo_ytpyp), the foobar2000 YouTube component, which includes this repository as a git submodule.
 
@@ -18,6 +19,7 @@ It exposes a plain C interface and builds as a static library (`ytpipe_core.lib`
 - [Link resolution in detail](#link-resolution-in-detail)
 - [Streaming in detail](#streaming-in-detail)
 - [Search, playlists, mixes and channels in detail](#search-playlists-mixes-and-channels-in-detail)
+- [Cookies](#cookies)
 - [Supported links](#supported-links)
 - [C interface reference](#c-interface-reference)
 - [Threading, errors and logging](#threading-errors-and-logging)
@@ -42,7 +44,7 @@ When you play a video, YouTube has to hand over a link to the actual audio file 
 - **The YouTube website** gets links that are scrambled. Unscrambling them means downloading YouTube's player JavaScript and running parts of it. That's most of what yt-dlp does, and it's why yt-dlp breaks whenever YouTube changes that code.
 - **YouTube's own apps** (iPhone, Vision Pro, Android VR headsets) talk to YouTube through its internal app API, called InnerTube. For many of these apps, YouTube sends back plain, ready-to-use links.
 
-`ytpipe_core` asks the way those apps do. It first gets a normal anonymous visitor session from YouTube, just like a freshly installed app would. Then it requests the video as the Vision Pro app. If that doesn't work, it tries the iPhone app and then the Android VR app. Whichever answers first wins. No JavaScript is run and nothing is unscrambled. It's one small web request, usually well under a second.
+`ytpipe_core` asks the way those apps do. It first gets a normal anonymous visitor session from YouTube, just like a freshly installed app would. Then it requests the video as the Vision Pro app. If that doesn't work, it tries the iPhone app and then the Android VR app. Whichever answers first wins. No JavaScript is run and nothing is unscrambled. It's one small web request, usually well under a second. (The one exception is a video that needs [cookies](#cookies).)
 
 ### Streaming instead of downloading
 
@@ -145,6 +147,25 @@ Each item carries:
 
 ---
 
+## Cookies
+
+The app clients can't use a login, so age-restricted, private and members-only videos need another way. If the host has set up cookies, and **only after an app client was refused**, the video is requested as YouTube's TV client (`TVHTML5`) with the user's login. An age restriction skips the remaining app clients, since they give the same answer. Playlists work the same way: anonymous first, then signed in. Network errors never cause a video to be requested with the login.
+
+- **Browser** (`ytpipe_set_cookies_from_browser`): yt-dlp's `BROWSER[:PROFILE][::CONTAINER]`. `firefox` (with containers), `brave`, `chrome`, `chromium`, `edge`, `opera`, `vivaldi`, `whale`. The most recently used profile is the default. Chromium cookies protected with app-bound encryption (`v20`) are deliberately not decrypted; the error suggests Firefox or a file.
+- **File** (`ytpipe_set_cookies_file`): Netscape cookies.txt.
+
+Only cookies for youtube.com are used. The database is copied to a temporary folder while it is read, then deleted. The login is kept in memory for 30 minutes, and read again sooner if YouTube refuses it. Requests that carry it go only to `www.youtube.com` and never follow redirects.
+
+### Unscrambling the TV client's links
+
+These links need YouTube's player JavaScript. `solver.rs` runs [yt-dlp's solver](https://github.com/yt-dlp/ejs) in an embedded [QuickJS-ng](https://github.com/quickjs-ng/quickjs) engine that has no file, network or system access.
+
+Preparing a player script takes about 10 seconds, so it happens on a low-priority background thread as soon as cookies are set, and the result is saved in the folder given to `ytpipe_set_cache_dir`. A newer script is looked for every 12 hours, again in the background.
+
+The request asks for no ad before the video (`adPlaybackContext`, as yt-dlp's `use_ad_playback_context` option does). If YouTube includes one anyway, it rejects the links until the ad would be over or could be skipped, and `ytpipe_fetch_range` waits for that. Links from the app clients never wait.
+
+---
+
 ## Supported links
 
 `ytpipe_extract_video_id` accepts:
@@ -210,6 +231,14 @@ int32_t ytpipe_get_video_info_ex(
 
 void ytpipe_invalidate_video(const char* video_id);
 
+void ytpipe_last_error(char* out, size_t out_max);
+
+void ytpipe_set_cache_dir(const char* dir);
+int32_t ytpipe_set_cookies_from_browser(const char* spec, char* out_error, size_t out_error_max);
+int32_t ytpipe_set_cookies_file(const char* path);
+void ytpipe_clear_cookies(void);
+int32_t ytpipe_check_cookies(char* out_error, size_t out_error_max);
+
 int64_t ytpipe_fetch_range(
     const char* stream_url, uint64_t start_byte, uint64_t end_byte,
     uint8_t* out_buf, size_t buf_capacity, uint64_t* out_total_size);
@@ -250,6 +279,18 @@ Resolves `video_id` (any supported link is accepted) to its title, channel, leng
 
 #### `ytpipe_invalidate_video`
 Drops the cached stream URL for that video (any supported link is accepted). Safe to call for videos that aren't cached.
+
+#### `ytpipe_last_error`
+Writes why the last `ytpipe_get_video_info` / `_ex` call on the same thread failed.
+
+#### `ytpipe_set_cache_dir`
+Folder for the prepared player script, created when needed. Call it before setting cookies. NULL or empty keeps the script in memory only. Cookies are never written there.
+
+#### `ytpipe_set_cookies_from_browser` / `ytpipe_set_cookies_file` / `ytpipe_clear_cookies`
+Choose where the login comes from, or stop using one. See [Cookies](#cookies). They return at once without reading the cookies, and forget all resolved links. The first two return `0` if the browser is not supported or the path is empty; no cookies are used then.
+
+#### `ytpipe_check_cookies`
+Reads the cookies and signs in. Returns `1` if YouTube accepts them, or `0` with a readable reason in `out_error`.
 
 #### `ytpipe_fetch_range`
 Reads bytes `start_byte`..`end_byte` (inclusive) of `stream_url` into `out_buf`, up to `buf_capacity` bytes. Returns the number of bytes read (which may be fewer than asked for), `-2` if the URL has expired or been rejected, or `-1` on any other error. Writes the total file size to `out_total_size` when the server reports it (left untouched otherwise). See [Streaming in detail](#streaming-in-detail).
@@ -325,6 +366,9 @@ ws2_32.lib crypt32.lib userenv.lib bcrypt.lib ntdll.lib synchronization.lib
 | Crate | Used for |
 | --- | --- |
 | `ureq` 2.x (with `json`) | Blocking HTTPS client (rustls TLS, so no OpenSSL needed) |
+| `rusqlite` (bundled SQLite) | Reading browsers' cookie databases |
+| `aes-gcm`, `base64`, `sha1` | Decrypting Chromium cookies, and YouTube's login header |
+| `cc` (build) | Compiling the bundled QuickJS-ng; needs Visual Studio 2022 17.5 or newer |
 | `serde` / `serde_json` | Building requests and reading InnerTube's JSON responses |
 
 ---
@@ -354,6 +398,11 @@ Running the live tests is the quickest way to find out whether YouTube has chang
 
 - **`src/lib.rs`**: the C interface. Argument checking, buffer copying, the panic guard, and the callback types.
 - **`src/innertube.rs`**: playback. Video ID extraction, the visitor session, the three app clients, format ranking, URL decoration, the stream-URL cache, and range fetching. Also the simple `search` wrapper.
+- **`src/cookies.rs`**: reading cookies from browsers and files.
+- **`src/auth.rs`**: the signed-in session and its request headers.
+- **`src/solver.rs`**: preparing the player script and unscrambling links.
+- **`src/js.rs`**, **`csrc/js_shim.c`**: the embedded JavaScript engine.
+- **`vendor/`**: QuickJS-ng 0.18.0 and yt-dlp's solver 0.9.0 (`ejs`), unmodified.
 - **`src/browse.rs`**: browsing. Link classification, the WEB client, search pages, the result parser, continuation paging, and playlist, mix and channel expansion.
 
 ---
@@ -365,6 +414,7 @@ Typical symptoms and where to look:
 - **Nothing plays; logs show every client failing** (`VISIONOS client failed …`, `IOS client failed …`): an app client has been blocked or its version retired. Update the client name, version, device model or OS version and User-Agent in `fetch_via_visionos` / `fetch_via_ios` / `fetch_via_android_vr`, or swap in a different client. The order of the `clients` array in `get_video_info` decides which is tried first.
 - **"No direct playable audio streams found"**: YouTube is returning scrambled links (`signatureCipher`) to that client. Switch to a client that still gets plain links.
 - **Playback cuts off after a minute or so**: googlevideo is throttling. Check that `cpn` (and, for VISIONOS, `visitorData`) are still being sent.
+- **Only videos that need cookies fail**: update `vendor/ejs` from its latest release, or `TV_CLIENT_VERSION`. The live tests `live_tv_client` and `live_player_survives_restart` cover this without a login.
 - **Search, playlists or channels return nothing**: the WEB layout has changed. Add any new renderer types to `parse_item` and `continuation_token` in `browse.rs`, or bump `WEB_CLIENT_VERSION`.
 
 Run the live tests after any change.
@@ -379,9 +429,9 @@ This only works as long as YouTube keeps handing those app clients plain links. 
 
 ## Privacy
 
-- No sign-in. The library never uses a Google account, cookies or passwords.
+- No sign-in by default. Cookies are used only if the host sets them up, and only for what YouTube refuses to give without them. They are never written to disk by the library, apart from the short-lived copy of the browser's database.
 - It only talks to YouTube's own servers: `www.youtube.com`, `youtubei.googleapis.com` and `*.googlevideo.com`. There is no server of ours in between, and no tracking.
-- YouTube sees an anonymous app session, nothing tied to the user. The visitor token is kept only in memory and never written to disk.
+- Without cookies, YouTube sees an anonymous app session, nothing tied to the user. The visitor token is kept only in memory and never written to disk.
 
 ---
 
@@ -398,5 +448,7 @@ lib_YTPYP is free and open-source software, released under the **MIT License**. 
 Copyright © 2026 Aman Kumar Gupta.
 
 The Rust crates it depends on (`serde`, `serde_json`, `ureq` and their dependencies) are distributed under their own permissive licenses, mostly MIT and/or Apache-2.0.
+
+`vendor/quickjs` (QuickJS-ng) is MIT-licensed. `vendor/ejs` is in the public domain (Unlicense) and bundles astring (MIT) and meriyah (ISC). Their license texts are in those folders and files.
 
 lib_YTPYP is not affiliated with or endorsed by YouTube or Google.
